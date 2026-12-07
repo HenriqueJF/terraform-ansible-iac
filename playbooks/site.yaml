@@ -1,0 +1,196 @@
+---
+
+- name: Aguardar as VMs ficarem prontas (SSH + cloud-init)
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Aguardar conexao SSH
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+
+    - name: Aguardar o cloud-init terminar
+      ansible.builtin.command: cloud-init status --wait
+      register: cloud_init
+      changed_when: false
+      failed_when: cloud_init.rc not in [0, 2]
+
+- name: Configurar o servidor de banco de dados (PostgreSQL)
+  hosts: dbserver
+  become: true
+  tasks:
+    - name: Instalar PostgreSQL e dependencias do modulo Ansible
+      ansible.builtin.apt:
+        name: [postgresql, python3-psycopg2, acl]
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Descobrir o diretorio de configuracao do cluster
+      ansible.builtin.find:
+        paths: /etc/postgresql
+        file_type: directory
+        recurse: false
+      register: pg_dirs
+
+    - name: Definir caminho do cluster
+      ansible.builtin.set_fact:
+        pg_conf_dir: "{{ pg_dirs.files[0].path }}/main"
+
+    - name: Aceitar conexoes na rede (listen_addresses)
+      ansible.builtin.copy:
+        dest: "{{ pg_conf_dir }}/conf.d/10-ansible.conf"
+        content: "listen_addresses = '*'\n"
+        owner: postgres
+        group: postgres
+        mode: "0644"
+      notify: Reiniciar PostgreSQL
+
+    - name: Liberar acesso do usuario da aplicacao pela rede virtual
+      ansible.builtin.lineinfile:
+        path: "{{ pg_conf_dir }}/pg_hba.conf"
+        line: "host {{ db_name }} {{ db_user }} {{ net_cidr }} scram-sha-256"
+      notify: Reiniciar PostgreSQL
+
+    - name: Garantir que o PostgreSQL esta rodando e habilitado
+      ansible.builtin.systemd:
+        name: postgresql
+        state: started
+        enabled: true
+
+    - name: Aplicar mudancas de configuracao pendentes
+      ansible.builtin.meta: flush_handlers
+
+    - name: Criar usuario do banco
+      community.postgresql.postgresql_user:
+        name: "{{ db_user }}"
+        password: "{{ db_password }}"
+      become_user: postgres
+      no_log: true
+
+    - name: Criar o banco de dados
+      community.postgresql.postgresql_db:
+        name: "{{ db_name }}"
+        owner: "{{ db_user }}"
+      become_user: postgres
+
+  handlers:
+    - name: Reiniciar PostgreSQL
+      ansible.builtin.systemd:
+        name: postgresql
+        state: restarted
+
+- name: Implantar a aplicacao Flask
+  hosts: appserver
+  become: true
+  tasks:
+    - name: Instalar Python, Flask, psycopg2 e gunicorn
+      ansible.builtin.apt:
+        name: [python3-flask, python3-psycopg2, gunicorn]
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Criar usuario de sistema da aplicacao
+      ansible.builtin.user:
+        name: "{{ app_user }}"
+        system: true
+        shell: /usr/sbin/nologin
+        create_home: false
+
+    - name: Criar diretorio da aplicacao
+      ansible.builtin.file:
+        path: "{{ app_dir }}"
+        state: directory
+        owner: "{{ app_user }}"
+        mode: "0755"
+
+    - name: Copiar o codigo da aplicacao
+      ansible.builtin.copy:
+        src: templates/app.py
+        dest: "{{ app_dir }}/app.py"
+        owner: "{{ app_user }}"
+        mode: "0644"
+      notify: Reiniciar aplicacao
+
+    - name: Gerar arquivo de variaveis de ambiente (credenciais do banco)
+      ansible.builtin.template:
+        src: flaskapp.env.j2
+        dest: /etc/flaskapp.env
+        owner: root
+        group: "{{ app_user }}"
+        mode: "0640"
+      notify: Reiniciar aplicacao
+
+    - name: Instalar a unit do systemd
+      ansible.builtin.template:
+        src: flaskapp.service.j2
+        dest: /etc/systemd/system/flaskapp.service
+        mode: "0644"
+      notify:
+        - Recarregar systemd
+        - Reiniciar aplicacao
+
+    - name: Garantir que a aplicacao esta rodando e habilitada no boot
+      ansible.builtin.systemd:
+        name: flaskapp
+        state: started
+        enabled: true
+        daemon_reload: true
+
+  handlers:
+    - name: Recarregar systemd
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    - name: Reiniciar aplicacao
+      ansible.builtin.systemd:
+        name: flaskapp
+        state: restarted
+
+- name: Configurar o proxy reverso Nginx
+  hosts: proxyserver
+  become: true
+  tasks:
+    - name: Instalar o Nginx
+      ansible.builtin.apt:
+        name: nginx
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Remover o site padrao
+      ansible.builtin.file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+      notify: Recarregar Nginx
+
+    - name: Instalar a configuracao do proxy reverso
+      ansible.builtin.template:
+        src: nginx-app.conf.j2
+        dest: /etc/nginx/conf.d/app.conf
+        mode: "0644"
+      notify: Recarregar Nginx
+
+    - name: Garantir que o Nginx esta rodando e habilitado no boot
+      ansible.builtin.systemd:
+        name: nginx
+        state: started
+        enabled: true
+
+    - name: Aplicar mudancas pendentes
+      ansible.builtin.meta: flush_handlers
+
+    - name: Verificar a cadeia completa Nginx -> App -> Banco
+      ansible.builtin.uri:
+        url: http://localhost/health
+        status_code: 200
+      register: health
+      retries: 10
+      delay: 3
+      until: health.status == 200
+
+  handlers:
+    - name: Recarregar Nginx
+      ansible.builtin.systemd:
+        name: nginx
+        state: reloaded
